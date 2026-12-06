@@ -23,13 +23,14 @@ import { ApiService } from "../../abstractions/api.service";
 import { AccountService } from "../../auth/abstractions/account.service";
 import { AutofillSettingsServiceAbstraction } from "../../autofill/services/autofill-settings.service";
 import { DomainSettingsService } from "../../autofill/services/domain-settings.service";
-import { UriMatchStrategySetting } from "../../models/domain/domain-service";
-import { ConfigService } from "../../platform/abstractions/config/config.service";
+import { UriMatchStrategy, UriMatchStrategySetting } from "../../models/domain/domain-service";
+import { ConfigService } from "../../platform/abstractions/config.service";
 import { UploadOptions } from "../../platform/abstractions/file-upload/file-upload.service";
 import { I18nService } from "../../platform/abstractions/i18n.service";
 import { LogService } from "../../platform/abstractions/log.service";
 import { uuidAsString } from "../../platform/abstractions/sdk/sdk.service";
 import { FileUploadType } from "../../platform/enums";
+import { Utils } from "../../platform/misc/utils";
 import { StateProvider } from "../../platform/state";
 import { CipherId, CollectionId, OrganizationId, UserId } from "../../types/guid";
 import { OrgKey, UserKey } from "../../types/key";
@@ -572,7 +573,7 @@ export class CipherService implements CipherServiceAbstraction {
       this.domainSettingsService.resolvedDefaultUriMatchStrategy$,
     );
 
-    return ciphers.filter((cipher) => {
+    const matches = ciphers.filter((cipher) => {
       if (CipherViewLikeUtils.isRestricted(cipher)) {
         return false;
       }
@@ -605,6 +606,17 @@ export class CipherService implements CipherServiceAbstraction {
 
       return false;
     });
+
+    // Stable-sort by match quality (higher = more specific match first) so that
+    // subdomain-specific logins appear before parent-domain logins.
+    // JavaScript's Array.sort is stable as of ES2019, so equal-quality items
+    // keep their original order.
+    if (matches.length > 1) {
+      const qualities = this.computeMatchQualities(matches, url, equivalentDomains, defaultMatch);
+      matches.sort((a, b) => (qualities.get(b) ?? 0) - (qualities.get(a) ?? 0));
+    }
+
+    return matches;
   }
 
   private async getAllDecryptedCiphersOfType(
@@ -1330,7 +1342,185 @@ export class CipherService implements CipherServiceAbstraction {
     return 0;
   }
 
-  sortCiphersByLastUsedThenName(a: CipherViewLike, b: CipherViewLike): number {
+  /**
+   * Computes a match-quality score for a single cipher against the given URL.
+   *
+   * Higher values mean a more specific / closer match between the cipher's stored URI and
+   * the target URL:
+   *  - 4 = Exact URI match
+   *  - 3 = Host match (full hostname matches, including subdomain, e.g. cipher for
+   *        `sub.example.com` when visiting `sub.example.com`)
+   *  - 2 = StartsWith match
+   *  - 1 = Cipher URI's hostname contains the target's hostname (or vice versa): the cipher
+   *        was saved for a more specific subdomain than the parent base domain
+   *        (e.g. cipher for `sub.example.com` when visiting `sub.example.com` under the
+   *        default Domain match strategy). This distinguishes subdomain-specific logins from
+   *        generic base-domain logins.
+   *  - 0 = Base domain match / Regex match / no match at all
+   *
+   * This is used to prioritize subdomain-specific logins over parent-domain logins
+   * in autofill suggestion lists.
+   */
+  private getUriMatchQuality(
+    cipher: CipherViewLike,
+    targetUri: string,
+    equivalentDomains: Set<string>,
+    defaultUriMatch: UriMatchStrategySetting,
+  ): number {
+    if (CipherViewLikeUtils.getType(cipher) !== CipherType.Login) {
+      return 0;
+    }
+
+    const login = CipherViewLikeUtils.getLogin(cipher);
+    if (!login) {
+      return 0;
+    }
+
+    // LoginView has .uris (array of LoginUriView). LoginListView has .uris too.
+    // Both have `uri` and `match` properties on each element.
+    const uris: Array<{ uri?: string; match?: UriMatchStrategySetting }> = (login as any).uris;
+    if (!uris?.length) {
+      return 0;
+    }
+
+    const targetHost = Utils.getHost(targetUri);
+
+    let bestQuality = 0;
+    for (const u of uris) {
+      if (!u.uri) {
+        continue;
+      }
+
+      const matchType = u.match ?? defaultUriMatch ?? UriMatchStrategy.Domain;
+      let quality = 0;
+
+      switch (matchType) {
+        case UriMatchStrategy.Host: {
+          const cipherHost = Utils.getHost(u.uri);
+          if (cipherHost && cipherHost === targetHost) {
+            quality = 3;
+          }
+          break;
+        }
+        case UriMatchStrategy.Exact:
+          quality = u.uri === targetUri ? 4 : 0;
+          break;
+        case UriMatchStrategy.StartsWith:
+          quality = targetUri.startsWith(u.uri) ? 2 : 0;
+          break;
+        case UriMatchStrategy.Domain: {
+          // The cipher matched by base domain. Within that, a cipher whose saved
+          // hostname is more specific than the base domain is more specific than
+          // one saved for the bare base domain.
+          const cipherHost = Utils.getHost(u.uri);
+          if (cipherHost) {
+            const targetHostWithoutPort = targetHost?.split(":")[0] ?? "";
+            const cipherHostWithoutPort = cipherHost.split(":")[0];
+            if (cipherHostWithoutPort === targetHostWithoutPort) {
+              // Cipher hostname equals target hostname: as specific as a Host match.
+              quality = 3;
+            } else if (
+              targetHostWithoutPort.endsWith("." + cipherHostWithoutPort) ||
+              cipherHostWithoutPort.endsWith("." + targetHostWithoutPort)
+            ) {
+              // One hostname is a subdomain of the other (within the same base
+              // domain). More specific than a bare base-domain cipher.
+              quality = 1;
+            }
+          }
+          break;
+        }
+        case UriMatchStrategy.RegularExpression:
+          try {
+            new RegExp(u.uri, "i").test(targetUri);
+          } catch {
+            // invalid regex
+          }
+          quality = 0;
+          break;
+        case UriMatchStrategy.Never:
+          quality = 0;
+          break;
+      }
+
+      if (quality > bestQuality) {
+        bestQuality = quality;
+      }
+    }
+
+    return bestQuality;
+  }
+
+  /**
+   * Computes match-quality scores for a set of ciphers against a URL.
+   * Returns a Map keyed by cipher reference.
+   */
+  computeMatchQualities<C extends CipherViewLike>(
+    ciphers: C[],
+    url: string,
+    equivalentDomains: Set<string>,
+    defaultMatch: UriMatchStrategySetting,
+  ): Map<C, number> {
+    const result = new Map<C, number>();
+    for (const cipher of ciphers) {
+      result.set(cipher, this.getUriMatchQuality(cipher, url, equivalentDomains, defaultMatch));
+    }
+    return result;
+  }
+
+  /**
+   * Computes match-quality scores for a set of ciphers against a URL, encapsulating the
+   * resolution of equivalent domains and default match strategy. This is the public
+   * entry point for call sites that need quality scores without managing domain settings
+   * access themselves.
+   *
+   * @returns A Map keyed by cipher reference with quality scores.
+   */
+  async computeMatchQualitiesForUrl<C extends CipherViewLike>(
+    ciphers: C[],
+    url: string,
+  ): Promise<Map<C, number>> {
+    const [equivalentDomains, defaultMatch] = await Promise.all([
+      firstValueFrom(this.domainSettingsService.getUrlEquivalentDomains(url)),
+      firstValueFrom(this.domainSettingsService.resolvedDefaultUriMatchStrategy$),
+    ]);
+    return this.computeMatchQualities(ciphers, url, equivalentDomains, defaultMatch);
+  }
+
+  /**
+   * Sorts ciphers for a specific URL by URI match quality (subdomain-specific logins
+   * before parent-domain logins), then by last-used date, then by name.
+   *
+   * This is a convenience method for call sites that want a quality-aware sort without
+   * managing the quality computation themselves. Returns a new sorted array.
+   */
+  async sortCiphersForUrl<C extends CipherViewLike>(
+    ciphers: C[],
+    url: string,
+  ): Promise<C[]> {
+    if (ciphers.length < 2) {
+      return ciphers;
+    }
+    const qualities = await this.computeMatchQualitiesForUrl(ciphers, url);
+    return [...ciphers].sort((a, b) =>
+      this.sortCiphersByLastUsedThenName(a, b, qualities as Map<CipherViewLike, number>),
+    );
+  }
+
+  sortCiphersByLastUsedThenName(
+    a: CipherViewLike,
+    b: CipherViewLike,
+    matchQualities?: Map<CipherViewLike, number>,
+  ): number {
+    // When match-quality scores are available, more specific URI matches come first.
+    if (matchQualities) {
+      const qa = matchQualities.get(a) ?? 0;
+      const qb = matchQualities.get(b) ?? 0;
+      if (qa !== qb) {
+        return qb - qa;
+      }
+    }
+
     const result = this.sortCiphersByLastUsed(a, b);
     if (result !== 0) {
       return result;
@@ -1685,7 +1875,23 @@ export class CipherService implements CipherServiceAbstraction {
         }
       }
 
-      this.sortedCiphersCache.addCiphers(cacheKey, ciphers);
+      // Ciphers already arrive from `getAllDecryptedForUrl` sorted by URI match
+      // quality first (subdomain-specific logins before parent-domain logins), then
+      // by last used. Cache them in that order without re-sorting.
+      this.sortedCiphersCache.addCiphers(cacheKey, ciphers, { preserveOrder: true });
+
+      // Cache per-URL match-quality scores so `getLastLaunched` can also use them
+      // as a primary sort key.
+      try {
+        const [equivalentDomains, defaultMatch] = await Promise.all([
+          firstValueFrom(this.domainSettingsService.getUrlEquivalentDomains(url)),
+          firstValueFrom(this.domainSettingsService.resolvedDefaultUriMatchStrategy$),
+        ]);
+        const qualities = this.computeMatchQualities(ciphers, url, equivalentDomains, defaultMatch);
+        this.sortedCiphersCache.setMatchQualities(cacheKey, qualities);
+      } catch {
+        // Non-fatal: without quality info the cache falls back to lastUsed/lastLaunched ordering.
+      }
     }
 
     if (lastLaunched) {

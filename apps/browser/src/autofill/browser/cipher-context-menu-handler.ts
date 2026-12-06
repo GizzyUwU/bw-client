@@ -57,7 +57,8 @@ export class CipherContextMenuHandler {
         includeOtherTypes: [CipherType.Card, CipherType.Identity],
       },
     );
-    ciphers.sort((a, b) => this.cipherService.sortCiphersByLastUsedThenName(a, b));
+    const qualities = await this.cipherService.computeMatchQualitiesForUrl(ciphers, url);
+    ciphers.sort((a, b) => this.cipherService.sortCiphersByLastUsedThenName(a, b, qualities));
 
     const groupedCiphers: Record<AutofillCipherTypeId, CipherView[]> = ciphers.reduce(
       (ciphersByType, cipher) => {

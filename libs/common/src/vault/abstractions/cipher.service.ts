@@ -306,7 +306,25 @@ export abstract class CipherService {
     admin: boolean,
   ): Promise<CipherData>;
   abstract sortCiphersByLastUsed(a: CipherViewLike, b: CipherViewLike): number;
-  abstract sortCiphersByLastUsedThenName(a: CipherViewLike, b: CipherViewLike): number;
+  abstract sortCiphersByLastUsedThenName(
+    a: CipherViewLike,
+    b: CipherViewLike,
+    matchQualities?: Map<CipherViewLike, number>,
+  ): number;
+  abstract computeMatchQualities<C extends CipherViewLike>(
+    ciphers: C[],
+    url: string,
+    equivalentDomains: Set<string>,
+    defaultMatch: UriMatchStrategySetting,
+  ): Map<C, number>;
+  abstract computeMatchQualitiesForUrl<C extends CipherViewLike>(
+    ciphers: C[],
+    url: string,
+  ): Promise<Map<C, number>>;
+  abstract sortCiphersForUrl<C extends CipherViewLike>(
+    ciphers: C[],
+    url: string,
+  ): Promise<C[]>;
   abstract getLocaleSortingFunction(): (a: CipherViewLike, b: CipherViewLike) => number;
   abstract softDelete(id: string | string[], userId: UserId): Promise<void>;
   abstract softDeleteWithServer(id: string, userId: UserId, asAdmin?: boolean): Promise<void>;

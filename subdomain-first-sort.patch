@@ -1,0 +1,638 @@
+diff --git a/apps/browser/src/autofill/background/overlay.background.spec.ts b/apps/browser/src/autofill/background/overlay.background.spec.ts
+index df28154..a14a0ca 100644
+--- a/apps/browser/src/autofill/background/overlay.background.spec.ts
++++ b/apps/browser/src/autofill/background/overlay.background.spec.ts
+@@ -214,6 +214,7 @@ describe("OverlayBackground", () => {
+     logService = mock<LogService>();
+     cipherService = mock<CipherService>({
+       getAllDecryptedForUrl: jest.fn().mockResolvedValue([]),
++      sortCiphersForUrl: jest.fn().mockImplementation(async (ciphers: any[]) => ciphers),
+     });
+     enableNotificationAnimationMock$ = new BehaviorSubject(true);
+     enableInlineMenuAnimationMock$ = new BehaviorSubject(true);
+diff --git a/apps/browser/src/autofill/background/overlay.background.ts b/apps/browser/src/autofill/background/overlay.background.ts
+index 9937cdf..3bf1f9f 100644
+--- a/apps/browser/src/autofill/background/overlay.background.ts
++++ b/apps/browser/src/autofill/background/overlay.background.ts
+@@ -585,13 +585,14 @@ export class OverlayBackground implements OverlayBackgroundInterface {
+       return this.getAllCipherTypeViews(currentTab, activeUserId);
+     }
+ 
+-    const cipherViews = (
++    const cipherViews = await this.cipherService.sortCiphersForUrl(
+       await this.fillCipherPolicy.ciphersForUrl(
+         currentTab.url || "",
+         activeUserId,
+         CipherUse.UserFill,
+-      )
+-    ).sort((a, b) => this.cipherService.sortCiphersByLastUsedThenName(a, b));
++      ),
++      currentTab.url || "",
++    );
+ 
+     return this.cardAndIdentityCiphers
+       ? cipherViews.concat(...this.cardAndIdentityCiphers)
+@@ -613,11 +614,12 @@ export class OverlayBackground implements OverlayBackgroundInterface {
+     }
+ 
+     this.cardAndIdentityCiphers.clear();
+-    const cipherViews = (
++    const cipherViews = await this.cipherService.sortCiphersForUrl(
+       await this.fillCipherPolicy.ciphersForUrl(currentTab.url || "", userId, CipherUse.UserFill, {
+         includeOtherTypes: [CipherType.Card, CipherType.Identity, CipherType.SshKey],
+-      })
+-    ).sort((a, b) => this.cipherService.sortCiphersByLastUsedThenName(a, b));
++      }),
++      currentTab.url || "",
++    );
+ 
+     if (!this.cardAndIdentityCiphers) {
+       return cipherViews;
+diff --git a/apps/browser/src/autofill/browser/cipher-context-menu-handler.ts b/apps/browser/src/autofill/browser/cipher-context-menu-handler.ts
+index 4661448..8e943cb 100644
+--- a/apps/browser/src/autofill/browser/cipher-context-menu-handler.ts
++++ b/apps/browser/src/autofill/browser/cipher-context-menu-handler.ts
+@@ -57,7 +57,8 @@ export class CipherContextMenuHandler {
+         includeOtherTypes: [CipherType.Card, CipherType.Identity],
+       },
+     );
+-    ciphers.sort((a, b) => this.cipherService.sortCiphersByLastUsedThenName(a, b));
++    const qualities = await this.cipherService.computeMatchQualitiesForUrl(ciphers, url);
++    ciphers.sort((a, b) => this.cipherService.sortCiphersByLastUsedThenName(a, b, qualities));
+ 
+     const groupedCiphers: Record<AutofillCipherTypeId, CipherView[]> = ciphers.reduce(
+       (ciphersByType, cipher) => {
+diff --git a/apps/browser/src/vault/popup/services/vault-popup-items.service.spec.ts b/apps/browser/src/vault/popup/services/vault-popup-items.service.spec.ts
+index 23f7bfa..2d6f7b5 100644
+--- a/apps/browser/src/vault/popup/services/vault-popup-items.service.spec.ts
++++ b/apps/browser/src/vault/popup/services/vault-popup-items.service.spec.ts
+@@ -126,6 +126,7 @@ describe("VaultPopupItemsService", () => {
+     cipherServiceMock.filterCiphersForUrl.mockImplementation(async (ciphers) =>
+       ciphers.filter((c) => ["0", "1"].includes(uuidAsString(c.id))),
+     );
++    cipherServiceMock.sortCiphersForUrl.mockImplementation(async (ciphers) => ciphers);
+     vaultSettingsServiceMock.showCardsCurrentTab$ = new BehaviorSubject(false);
+     vaultSettingsServiceMock.showIdentitiesCurrentTab$ = new BehaviorSubject(false);
+ 
+@@ -303,7 +304,7 @@ describe("VaultPopupItemsService", () => {
+             expectedTypeOrder[CipherViewLikeUtils.getType(next)],
+           );
+         }
+-        expect(cipherServiceMock.sortCiphersByLastUsedThenName).toHaveBeenCalled();
++        expect(cipherServiceMock.sortCiphersForUrl).toHaveBeenCalled();
+         done();
+       });
+     });
+diff --git a/apps/browser/src/vault/popup/services/vault-popup-items.service.ts b/apps/browser/src/vault/popup/services/vault-popup-items.service.ts
+index eabd733..cbe5b2b 100644
+--- a/apps/browser/src/vault/popup/services/vault-popup-items.service.ts
++++ b/apps/browser/src/vault/popup/services/vault-popup-items.service.ts
+@@ -242,7 +242,8 @@ export class VaultPopupItemsService {
+ 
+   /**
+    * List of ciphers that can be used for autofill on the current tab. Includes cards and/or identities
+-   * if enabled in the vault settings. Ciphers are sorted by type, then by last used date, then by name.
++   * if enabled in the vault settings. Ciphers are sorted by type, then by URI match quality
++   * (subdomain-specific logins before parent-domain logins), then by last used date, then by name.
+    *
+    * See {@link refreshCurrentTab} to trigger re-evaluation of the current tab.
+    */
+@@ -255,9 +256,17 @@ export class VaultPopupItemsService {
+       if (!tab || !tab.url) {
+         return of([]);
+       }
+-      return this.cipherService.filterCiphersForUrl(ciphers, tab.url, otherTypes);
++      const url = tab.url;
++      return this.cipherService
++        .filterCiphersForUrl(ciphers, url, otherTypes)
++        .then((filtered) =>
++          // Two-pass sort: first by URI match quality + last used + name (quality-aware),
++          // then stably by type (preserves quality order within same type).
++          this.cipherService
++            .sortCiphersForUrl(filtered, url)
++            .then((sorted) => sorted.sort(this.sortByType.bind(this))),
++        );
+     }),
+-    map((ciphers) => ciphers.sort(this.sortCiphersForAutofill.bind(this))),
+     shareReplay({ refCount: false, bufferSize: 1 }),
+   );
+ 
+@@ -419,10 +428,10 @@ export class VaultPopupItemsService {
+ 
+   /**
+    * Sort function for ciphers to be used in the autofill section of the Vault tab.
+-   * Sorts by type, then by last used date, and finally by name.
++   * Sorts by cipher type only (login, card, identity, etc.).
+    * @private
+    */
+-  private sortCiphersForAutofill(a: CipherViewLike, b: CipherViewLike): number {
++  private sortByType(a: CipherViewLike, b: CipherViewLike): number {
+     const typeOrder = {
+       [CipherType.Login]: 1,
+       [CipherType.Card]: 2,
+@@ -434,15 +443,13 @@ export class VaultPopupItemsService {
+     const aType = CipherViewLikeUtils.getType(a);
+     const bType = CipherViewLikeUtils.getType(b);
+ 
+-    // Compare types first
+     if (typeOrder[aType] < typeOrder[bType]) {
+       return -1;
+     } else if (typeOrder[aType] > typeOrder[bType]) {
+       return 1;
+     }
+ 
+-    // If types are the same, then sort by last used then name
+-    return this.cipherService.sortCiphersByLastUsedThenName(a, b);
++    return 0;
+   }
+ }
+ 
+diff --git a/apps/desktop/src/services/encrypted-message-handler.service.ts b/apps/desktop/src/services/encrypted-message-handler.service.ts
+index ccbc7c5..7801b05 100644
+--- a/apps/desktop/src/services/encrypted-message-handler.service.ts
++++ b/apps/desktop/src/services/encrypted-message-handler.service.ts
+@@ -119,9 +119,8 @@ export class EncryptedMessageHandlerService {
+     }
+ 
+     const ciphers = await this.cipherService.getAllDecryptedForUrl(payload.uri, activeUserId);
+-    ciphers.sort((a, b) => this.cipherService.sortCiphersByLastUsedThenName(a, b));
+-
+-    ciphers.forEach((c) => {
++    const sortedCiphers = await this.cipherService.sortCiphersForUrl(ciphers, payload.uri);
++    sortedCiphers.forEach((c) => {
+       ciphersResponse.push({
+         userId: activeUserId,
+         credentialId: c.id,
+diff --git a/libs/common/src/vault/abstractions/cipher.service.ts b/libs/common/src/vault/abstractions/cipher.service.ts
+index 5820c45..9cd6b5b 100644
+--- a/libs/common/src/vault/abstractions/cipher.service.ts
++++ b/libs/common/src/vault/abstractions/cipher.service.ts
+@@ -306,7 +306,25 @@ export abstract class CipherService {
+     admin: boolean,
+   ): Promise<CipherData>;
+   abstract sortCiphersByLastUsed(a: CipherViewLike, b: CipherViewLike): number;
+-  abstract sortCiphersByLastUsedThenName(a: CipherViewLike, b: CipherViewLike): number;
++  abstract sortCiphersByLastUsedThenName(
++    a: CipherViewLike,
++    b: CipherViewLike,
++    matchQualities?: Map<CipherViewLike, number>,
++  ): number;
++  abstract computeMatchQualities<C extends CipherViewLike>(
++    ciphers: C[],
++    url: string,
++    equivalentDomains: Set<string>,
++    defaultMatch: UriMatchStrategySetting,
++  ): Map<C, number>;
++  abstract computeMatchQualitiesForUrl<C extends CipherViewLike>(
++    ciphers: C[],
++    url: string,
++  ): Promise<Map<C, number>>;
++  abstract sortCiphersForUrl<C extends CipherViewLike>(
++    ciphers: C[],
++    url: string,
++  ): Promise<C[]>;
+   abstract getLocaleSortingFunction(): (a: CipherViewLike, b: CipherViewLike) => number;
+   abstract softDelete(id: string | string[], userId: UserId): Promise<void>;
+   abstract softDeleteWithServer(id: string, userId: UserId, asAdmin?: boolean): Promise<void>;
+diff --git a/libs/common/src/vault/models/domain/sorted-ciphers-cache.ts b/libs/common/src/vault/models/domain/sorted-ciphers-cache.ts
+index 49c6eed..2f28357 100644
+--- a/libs/common/src/vault/models/domain/sorted-ciphers-cache.ts
++++ b/libs/common/src/vault/models/domain/sorted-ciphers-cache.ts
+@@ -1,5 +1,6 @@
+ // FIXME: Update this file to be type safe and remove this and next line
+ // @ts-strict-ignore
++import { CipherViewLike } from "../utils/cipher-view-like-utils";
+ import { CipherView } from "../view/cipher.view";
+ 
+ const CacheTTL = 3000;
+@@ -14,12 +15,26 @@ export class SortedCiphersCache {
+     return this.sortedCiphersByUrl.has(url);
+   }
+ 
+-  addCiphers(url: string, ciphers: CipherView[]) {
+-    ciphers.sort(this.comparator);
++  addCiphers(url: string, ciphers: CipherView[], options?: { preserveOrder?: boolean }) {
++    if (!options?.preserveOrder) {
++      ciphers.sort(this.comparator);
++    }
+     this.sortedCiphersByUrl.set(url, new Ciphers(ciphers));
+     this.resetTimer(url);
+   }
+ 
++  /**
++   * Attaches URI match-quality scores to the cached cipher list for `url`. These scores
++   * are used by `getLastLaunched` to ensure that subdomain-specific logins are preferred
++   * over parent-domain logins even when cycling through "last launched" results.
++   */
++  setMatchQualities(url: string, qualities: Map<CipherViewLike, number>) {
++    const cached = this.sortedCiphersByUrl.get(url);
++    if (cached) {
++      cached.setMatchQualities(qualities);
++    }
++  }
++
+   getLastUsed(url: string) {
+     this.resetTimer(url);
+     return this.isCached(url) ? this.sortedCiphersByUrl.get(url).getLastUsed() : null;
+@@ -59,9 +74,14 @@ export class SortedCiphersCache {
+ 
+ class Ciphers {
+   lastUsedIndex = -1;
++  private matchQualities: Map<CipherViewLike, number> | null = null;
+ 
+   constructor(private readonly ciphers: CipherView[]) {}
+ 
++  setMatchQualities(qualities: Map<CipherViewLike, number>) {
++    this.matchQualities = qualities;
++  }
++
+   getLastUsed() {
+     this.lastUsedIndex = Math.max(this.lastUsedIndex, 0);
+     return this.ciphers[this.lastUsedIndex];
+@@ -69,10 +89,26 @@ class Ciphers {
+ 
+   getLastLaunched() {
+     const usedCiphers = this.ciphers.filter((cipher) => cipher.localData?.lastLaunched);
+-    const sortedCiphers = usedCiphers.sort(
+-      (x, y) => y.localData.lastLaunched.valueOf() - x.localData.lastLaunched.valueOf(),
+-    );
+-    return sortedCiphers[0];
++    if (usedCiphers.length === 0) {
++      return null;
++    }
++
++    const qualities = this.matchQualities;
++    usedCiphers.sort((x, y) => {
++      // Primary: URI match quality (higher = more specific). Subdomain-specific
++      // logins always beat parent-domain logins, regardless of when they were launched.
++      if (qualities) {
++        const qx = qualities.get(x) ?? 0;
++        const qy = qualities.get(y) ?? 0;
++        if (qx !== qy) {
++          return qy - qx;
++        }
++      }
++
++      // Secondary: most recent launch timestamp wins within the same quality tier.
++      return y.localData.lastLaunched.valueOf() - x.localData.lastLaunched.valueOf();
++    });
++    return usedCiphers[0];
+   }
+ 
+   getNextIndex() {
+diff --git a/libs/common/src/vault/services/cipher.service.spec.ts b/libs/common/src/vault/services/cipher.service.spec.ts
+index 1e0776a..8eef376 100644
+--- a/libs/common/src/vault/services/cipher.service.spec.ts
++++ b/libs/common/src/vault/services/cipher.service.spec.ts
+@@ -617,6 +617,7 @@ describe("Cipher Service", () => {
+ 
+       beforeEach(() => {
+         domainSettingsService.getUrlEquivalentDomains.mockReturnValue(of(new Set<string>()));
++        domainSettingsService.resolvedDefaultUriMatchStrategy$ = of(UriMatchStrategy.Domain);
+       });
+ 
+       it("excludes a restricted login with a matching URI", async () => {
+@@ -642,6 +643,83 @@ describe("Cipher Service", () => {
+ 
+         expect(result).toEqual([view]);
+       });
++
++      it("prioritizes host-matched (subdomain) logins over domain-matched (parent) logins", async () => {
++        // Visiting sub.example.com: a cipher for sub.example.com (host match, quality=3) should
++        // appear before one for example.com (domain-only match, quality=0).
++        const subdomainLogin = new CipherView();
++        subdomainLogin.id = "sub-login" as CipherId;
++        subdomainLogin.type = CipherType.Login;
++        subdomainLogin.name = "Subdomain Login";
++        subdomainLogin.login = new LoginView();
++        const subUri = new LoginUriView();
++        subUri.uri = "https://sub.example.com";
++        subUri.match = UriMatchStrategy.Host;
++        subdomainLogin.login.uris = [subUri];
++
++        const parentLogin = new CipherView();
++        parentLogin.id = "parent-login" as CipherId;
++        parentLogin.type = CipherType.Login;
++        parentLogin.name = "Parent Login";
++        parentLogin.login = new LoginView();
++        const parentUri = new LoginUriView();
++        parentUri.uri = "https://example.com";
++        // Domain match strategy (default): matches anything under example.com
++        // but is less specific than a subdomain-specific Host match.
++        parentUri.match = UriMatchStrategy.Domain;
++        parentLogin.login.uris = [parentUri];
++
++        const result = await cipherService.filterCiphersForUrl(
++          // Give parent first in input to verify sort actually re-orders
++          [parentLogin, subdomainLogin],
++          "https://sub.example.com/login",
++          undefined,
++          UriMatchStrategy.Domain,
++        );
++
++        // Subdomain (host match, quality=3) must come before parent domain (quality=0)
++        expect(result).toHaveLength(2);
++        expect(result[0].id).toBe("sub-login");
++        expect(result[1].id).toBe("parent-login");
++      });
++
++      it("prioritizes a subdomain-specific Domain cipher over a bare base-domain cipher", async () => {
++        // Two ciphers both saved with Domain match strategy. The one saved for the
++        // specific subdomain should come first when visiting that subdomain.
++        const subDomainLogin = new CipherView();
++        subDomainLogin.id = "sub-domain" as CipherId;
++        subDomainLogin.type = CipherType.Login;
++        subDomainLogin.name = "Sub Domain Login";
++        subDomainLogin.login = new LoginView();
++        const subUri = new LoginUriView();
++        subUri.uri = "https://sub.example.com";
++        subUri.match = UriMatchStrategy.Domain;
++        subDomainLogin.login.uris = [subUri];
++
++        const baseDomainLogin = new CipherView();
++        baseDomainLogin.id = "base-domain" as CipherId;
++        baseDomainLogin.type = CipherType.Login;
++        baseDomainLogin.name = "Base Domain Login";
++        baseDomainLogin.login = new LoginView();
++        const baseUri = new LoginUriView();
++        baseUri.uri = "https://example.com";
++        baseUri.match = UriMatchStrategy.Domain;
++        baseDomainLogin.login.uris = [baseUri];
++
++        const result = await cipherService.filterCiphersForUrl(
++          // Give base-domain first to verify the sort re-orders
++          [baseDomainLogin, subDomainLogin],
++          "https://sub.example.com/login",
++          undefined,
++          UriMatchStrategy.Domain,
++        );
++
++        expect(result).toHaveLength(2);
++        // sub.example.com cipher (quality=3, hostname matches target exactly)
++        // beats example.com cipher (quality=0, just the base domain)
++        expect(result[0].id).toBe("sub-domain");
++        expect(result[1].id).toBe("base-domain");
++      });
+     });
+   });
+ 
+diff --git a/libs/common/src/vault/services/cipher.service.ts b/libs/common/src/vault/services/cipher.service.ts
+index aa60c5b..a2fffa8 100644
+--- a/libs/common/src/vault/services/cipher.service.ts
++++ b/libs/common/src/vault/services/cipher.service.ts
+@@ -23,13 +23,14 @@ import { ApiService } from "../../abstractions/api.service";
+ import { AccountService } from "../../auth/abstractions/account.service";
+ import { AutofillSettingsServiceAbstraction } from "../../autofill/services/autofill-settings.service";
+ import { DomainSettingsService } from "../../autofill/services/domain-settings.service";
+-import { UriMatchStrategySetting } from "../../models/domain/domain-service";
+-import { ConfigService } from "../../platform/abstractions/config/config.service";
++import { UriMatchStrategy, UriMatchStrategySetting } from "../../models/domain/domain-service";
++import { ConfigService } from "../../platform/abstractions/config.service";
+ import { UploadOptions } from "../../platform/abstractions/file-upload/file-upload.service";
+ import { I18nService } from "../../platform/abstractions/i18n.service";
+ import { LogService } from "../../platform/abstractions/log.service";
+ import { uuidAsString } from "../../platform/abstractions/sdk/sdk.service";
+ import { FileUploadType } from "../../platform/enums";
++import { Utils } from "../../platform/misc/utils";
+ import { StateProvider } from "../../platform/state";
+ import { CipherId, CollectionId, OrganizationId, UserId } from "../../types/guid";
+ import { OrgKey, UserKey } from "../../types/key";
+@@ -572,7 +573,7 @@ export class CipherService implements CipherServiceAbstraction {
+       this.domainSettingsService.resolvedDefaultUriMatchStrategy$,
+     );
+ 
+-    return ciphers.filter((cipher) => {
++    const matches = ciphers.filter((cipher) => {
+       if (CipherViewLikeUtils.isRestricted(cipher)) {
+         return false;
+       }
+@@ -605,6 +606,17 @@ export class CipherService implements CipherServiceAbstraction {
+ 
+       return false;
+     });
++
++    // Stable-sort by match quality (higher = more specific match first) so that
++    // subdomain-specific logins appear before parent-domain logins.
++    // JavaScript's Array.sort is stable as of ES2019, so equal-quality items
++    // keep their original order.
++    if (matches.length > 1) {
++      const qualities = this.computeMatchQualities(matches, url, equivalentDomains, defaultMatch);
++      matches.sort((a, b) => (qualities.get(b) ?? 0) - (qualities.get(a) ?? 0));
++    }
++
++    return matches;
+   }
+ 
+   private async getAllDecryptedCiphersOfType(
+@@ -1330,7 +1342,185 @@ export class CipherService implements CipherServiceAbstraction {
+     return 0;
+   }
+ 
+-  sortCiphersByLastUsedThenName(a: CipherViewLike, b: CipherViewLike): number {
++  /**
++   * Computes a match-quality score for a single cipher against the given URL.
++   *
++   * Higher values mean a more specific / closer match between the cipher's stored URI and
++   * the target URL:
++   *  - 4 = Exact URI match
++   *  - 3 = Host match (full hostname matches, including subdomain, e.g. cipher for
++   *        `sub.example.com` when visiting `sub.example.com`)
++   *  - 2 = StartsWith match
++   *  - 1 = Cipher URI's hostname contains the target's hostname (or vice versa): the cipher
++   *        was saved for a more specific subdomain than the parent base domain
++   *        (e.g. cipher for `sub.example.com` when visiting `sub.example.com` under the
++   *        default Domain match strategy). This distinguishes subdomain-specific logins from
++   *        generic base-domain logins.
++   *  - 0 = Base domain match / Regex match / no match at all
++   *
++   * This is used to prioritize subdomain-specific logins over parent-domain logins
++   * in autofill suggestion lists.
++   */
++  private getUriMatchQuality(
++    cipher: CipherViewLike,
++    targetUri: string,
++    equivalentDomains: Set<string>,
++    defaultUriMatch: UriMatchStrategySetting,
++  ): number {
++    if (CipherViewLikeUtils.getType(cipher) !== CipherType.Login) {
++      return 0;
++    }
++
++    const login = CipherViewLikeUtils.getLogin(cipher);
++    if (!login) {
++      return 0;
++    }
++
++    // LoginView has .uris (array of LoginUriView). LoginListView has .uris too.
++    // Both have `uri` and `match` properties on each element.
++    const uris: Array<{ uri?: string; match?: UriMatchStrategySetting }> = (login as any).uris;
++    if (!uris?.length) {
++      return 0;
++    }
++
++    const targetHost = Utils.getHost(targetUri);
++
++    let bestQuality = 0;
++    for (const u of uris) {
++      if (!u.uri) {
++        continue;
++      }
++
++      const matchType = u.match ?? defaultUriMatch ?? UriMatchStrategy.Domain;
++      let quality = 0;
++
++      switch (matchType) {
++        case UriMatchStrategy.Host: {
++          const cipherHost = Utils.getHost(u.uri);
++          if (cipherHost && cipherHost === targetHost) {
++            quality = 3;
++          }
++          break;
++        }
++        case UriMatchStrategy.Exact:
++          quality = u.uri === targetUri ? 4 : 0;
++          break;
++        case UriMatchStrategy.StartsWith:
++          quality = targetUri.startsWith(u.uri) ? 2 : 0;
++          break;
++        case UriMatchStrategy.Domain: {
++          // The cipher matched by base domain. Within that, a cipher whose saved
++          // hostname is more specific than the base domain is more specific than
++          // one saved for the bare base domain.
++          const cipherHost = Utils.getHost(u.uri);
++          if (cipherHost) {
++            const targetHostWithoutPort = targetHost?.split(":")[0] ?? "";
++            const cipherHostWithoutPort = cipherHost.split(":")[0];
++            if (cipherHostWithoutPort === targetHostWithoutPort) {
++              // Cipher hostname equals target hostname: as specific as a Host match.
++              quality = 3;
++            } else if (
++              targetHostWithoutPort.endsWith("." + cipherHostWithoutPort) ||
++              cipherHostWithoutPort.endsWith("." + targetHostWithoutPort)
++            ) {
++              // One hostname is a subdomain of the other (within the same base
++              // domain). More specific than a bare base-domain cipher.
++              quality = 1;
++            }
++          }
++          break;
++        }
++        case UriMatchStrategy.RegularExpression:
++          try {
++            new RegExp(u.uri, "i").test(targetUri);
++          } catch {
++            // invalid regex
++          }
++          quality = 0;
++          break;
++        case UriMatchStrategy.Never:
++          quality = 0;
++          break;
++      }
++
++      if (quality > bestQuality) {
++        bestQuality = quality;
++      }
++    }
++
++    return bestQuality;
++  }
++
++  /**
++   * Computes match-quality scores for a set of ciphers against a URL.
++   * Returns a Map keyed by cipher reference.
++   */
++  computeMatchQualities<C extends CipherViewLike>(
++    ciphers: C[],
++    url: string,
++    equivalentDomains: Set<string>,
++    defaultMatch: UriMatchStrategySetting,
++  ): Map<C, number> {
++    const result = new Map<C, number>();
++    for (const cipher of ciphers) {
++      result.set(cipher, this.getUriMatchQuality(cipher, url, equivalentDomains, defaultMatch));
++    }
++    return result;
++  }
++
++  /**
++   * Computes match-quality scores for a set of ciphers against a URL, encapsulating the
++   * resolution of equivalent domains and default match strategy. This is the public
++   * entry point for call sites that need quality scores without managing domain settings
++   * access themselves.
++   *
++   * @returns A Map keyed by cipher reference with quality scores.
++   */
++  async computeMatchQualitiesForUrl<C extends CipherViewLike>(
++    ciphers: C[],
++    url: string,
++  ): Promise<Map<C, number>> {
++    const [equivalentDomains, defaultMatch] = await Promise.all([
++      firstValueFrom(this.domainSettingsService.getUrlEquivalentDomains(url)),
++      firstValueFrom(this.domainSettingsService.resolvedDefaultUriMatchStrategy$),
++    ]);
++    return this.computeMatchQualities(ciphers, url, equivalentDomains, defaultMatch);
++  }
++
++  /**
++   * Sorts ciphers for a specific URL by URI match quality (subdomain-specific logins
++   * before parent-domain logins), then by last-used date, then by name.
++   *
++   * This is a convenience method for call sites that want a quality-aware sort without
++   * managing the quality computation themselves. Returns a new sorted array.
++   */
++  async sortCiphersForUrl<C extends CipherViewLike>(
++    ciphers: C[],
++    url: string,
++  ): Promise<C[]> {
++    if (ciphers.length < 2) {
++      return ciphers;
++    }
++    const qualities = await this.computeMatchQualitiesForUrl(ciphers, url);
++    return [...ciphers].sort((a, b) =>
++      this.sortCiphersByLastUsedThenName(a, b, qualities as Map<CipherViewLike, number>),
++    );
++  }
++
++  sortCiphersByLastUsedThenName(
++    a: CipherViewLike,
++    b: CipherViewLike,
++    matchQualities?: Map<CipherViewLike, number>,
++  ): number {
++    // When match-quality scores are available, more specific URI matches come first.
++    if (matchQualities) {
++      const qa = matchQualities.get(a) ?? 0;
++      const qb = matchQualities.get(b) ?? 0;
++      if (qa !== qb) {
++        return qb - qa;
++      }
++    }
++
+     const result = this.sortCiphersByLastUsed(a, b);
+     if (result !== 0) {
+       return result;
+@@ -1685,7 +1875,23 @@ export class CipherService implements CipherServiceAbstraction {
+         }
+       }
+ 
+-      this.sortedCiphersCache.addCiphers(cacheKey, ciphers);
++      // Ciphers already arrive from `getAllDecryptedForUrl` sorted by URI match
++      // quality first (subdomain-specific logins before parent-domain logins), then
++      // by last used. Cache them in that order without re-sorting.
++      this.sortedCiphersCache.addCiphers(cacheKey, ciphers, { preserveOrder: true });
++
++      // Cache per-URL match-quality scores so `getLastLaunched` can also use them
++      // as a primary sort key.
++      try {
++        const [equivalentDomains, defaultMatch] = await Promise.all([
++          firstValueFrom(this.domainSettingsService.getUrlEquivalentDomains(url)),
++          firstValueFrom(this.domainSettingsService.resolvedDefaultUriMatchStrategy$),
++        ]);
++        const qualities = this.computeMatchQualities(ciphers, url, equivalentDomains, defaultMatch);
++        this.sortedCiphersCache.setMatchQualities(cacheKey, qualities);
++      } catch {
++        // Non-fatal: without quality info the cache falls back to lastUsed/lastLaunched ordering.
++      }
+     }
+ 
+     if (lastLaunched) {

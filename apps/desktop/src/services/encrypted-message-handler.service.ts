@@ -119,9 +119,8 @@ export class EncryptedMessageHandlerService {
     }
 
     const ciphers = await this.cipherService.getAllDecryptedForUrl(payload.uri, activeUserId);
-    ciphers.sort((a, b) => this.cipherService.sortCiphersByLastUsedThenName(a, b));
-
-    ciphers.forEach((c) => {
+    const sortedCiphers = await this.cipherService.sortCiphersForUrl(ciphers, payload.uri);
+    sortedCiphers.forEach((c) => {
       ciphersResponse.push({
         userId: activeUserId,
         credentialId: c.id,

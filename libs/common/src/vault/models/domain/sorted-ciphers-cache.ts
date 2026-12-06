@@ -1,5 +1,6 @@
 // FIXME: Update this file to be type safe and remove this and next line
 // @ts-strict-ignore
+import { CipherViewLike } from "../utils/cipher-view-like-utils";
 import { CipherView } from "../view/cipher.view";
 
 const CacheTTL = 3000;
@@ -14,10 +15,24 @@ export class SortedCiphersCache {
     return this.sortedCiphersByUrl.has(url);
   }
 
-  addCiphers(url: string, ciphers: CipherView[]) {
-    ciphers.sort(this.comparator);
+  addCiphers(url: string, ciphers: CipherView[], options?: { preserveOrder?: boolean }) {
+    if (!options?.preserveOrder) {
+      ciphers.sort(this.comparator);
+    }
     this.sortedCiphersByUrl.set(url, new Ciphers(ciphers));
     this.resetTimer(url);
+  }
+
+  /**
+   * Attaches URI match-quality scores to the cached cipher list for `url`. These scores
+   * are used by `getLastLaunched` to ensure that subdomain-specific logins are preferred
+   * over parent-domain logins even when cycling through "last launched" results.
+   */
+  setMatchQualities(url: string, qualities: Map<CipherViewLike, number>) {
+    const cached = this.sortedCiphersByUrl.get(url);
+    if (cached) {
+      cached.setMatchQualities(qualities);
+    }
   }
 
   getLastUsed(url: string) {
@@ -59,8 +74,13 @@ export class SortedCiphersCache {
 
 class Ciphers {
   lastUsedIndex = -1;
+  private matchQualities: Map<CipherViewLike, number> | null = null;
 
   constructor(private readonly ciphers: CipherView[]) {}
+
+  setMatchQualities(qualities: Map<CipherViewLike, number>) {
+    this.matchQualities = qualities;
+  }
 
   getLastUsed() {
     this.lastUsedIndex = Math.max(this.lastUsedIndex, 0);
@@ -69,10 +89,26 @@ class Ciphers {
 
   getLastLaunched() {
     const usedCiphers = this.ciphers.filter((cipher) => cipher.localData?.lastLaunched);
-    const sortedCiphers = usedCiphers.sort(
-      (x, y) => y.localData.lastLaunched.valueOf() - x.localData.lastLaunched.valueOf(),
-    );
-    return sortedCiphers[0];
+    if (usedCiphers.length === 0) {
+      return null;
+    }
+
+    const qualities = this.matchQualities;
+    usedCiphers.sort((x, y) => {
+      // Primary: URI match quality (higher = more specific). Subdomain-specific
+      // logins always beat parent-domain logins, regardless of when they were launched.
+      if (qualities) {
+        const qx = qualities.get(x) ?? 0;
+        const qy = qualities.get(y) ?? 0;
+        if (qx !== qy) {
+          return qy - qx;
+        }
+      }
+
+      // Secondary: most recent launch timestamp wins within the same quality tier.
+      return y.localData.lastLaunched.valueOf() - x.localData.lastLaunched.valueOf();
+    });
+    return usedCiphers[0];
   }
 
   getNextIndex() {

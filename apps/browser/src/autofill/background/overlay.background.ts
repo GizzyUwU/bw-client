@@ -585,13 +585,14 @@ export class OverlayBackground implements OverlayBackgroundInterface {
       return this.getAllCipherTypeViews(currentTab, activeUserId);
     }
 
-    const cipherViews = (
+    const cipherViews = await this.cipherService.sortCiphersForUrl(
       await this.fillCipherPolicy.ciphersForUrl(
         currentTab.url || "",
         activeUserId,
         CipherUse.UserFill,
-      )
-    ).sort((a, b) => this.cipherService.sortCiphersByLastUsedThenName(a, b));
+      ),
+      currentTab.url || "",
+    );
 
     return this.cardAndIdentityCiphers
       ? cipherViews.concat(...this.cardAndIdentityCiphers)
@@ -613,11 +614,12 @@ export class OverlayBackground implements OverlayBackgroundInterface {
     }
 
     this.cardAndIdentityCiphers.clear();
-    const cipherViews = (
+    const cipherViews = await this.cipherService.sortCiphersForUrl(
       await this.fillCipherPolicy.ciphersForUrl(currentTab.url || "", userId, CipherUse.UserFill, {
         includeOtherTypes: [CipherType.Card, CipherType.Identity, CipherType.SshKey],
-      })
-    ).sort((a, b) => this.cipherService.sortCiphersByLastUsedThenName(a, b));
+      }),
+      currentTab.url || "",
+    );
 
     if (!this.cardAndIdentityCiphers) {
       return cipherViews;

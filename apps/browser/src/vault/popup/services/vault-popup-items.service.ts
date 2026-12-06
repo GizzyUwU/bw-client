@@ -242,7 +242,8 @@ export class VaultPopupItemsService {
 
   /**
    * List of ciphers that can be used for autofill on the current tab. Includes cards and/or identities
-   * if enabled in the vault settings. Ciphers are sorted by type, then by last used date, then by name.
+   * if enabled in the vault settings. Ciphers are sorted by type, then by URI match quality
+   * (subdomain-specific logins before parent-domain logins), then by last used date, then by name.
    *
    * See {@link refreshCurrentTab} to trigger re-evaluation of the current tab.
    */
@@ -255,9 +256,17 @@ export class VaultPopupItemsService {
       if (!tab || !tab.url) {
         return of([]);
       }
-      return this.cipherService.filterCiphersForUrl(ciphers, tab.url, otherTypes);
+      const url = tab.url;
+      return this.cipherService
+        .filterCiphersForUrl(ciphers, url, otherTypes)
+        .then((filtered) =>
+          // Two-pass sort: first by URI match quality + last used + name (quality-aware),
+          // then stably by type (preserves quality order within same type).
+          this.cipherService
+            .sortCiphersForUrl(filtered, url)
+            .then((sorted) => sorted.sort(this.sortByType.bind(this))),
+        );
     }),
-    map((ciphers) => ciphers.sort(this.sortCiphersForAutofill.bind(this))),
     shareReplay({ refCount: false, bufferSize: 1 }),
   );
 
@@ -419,10 +428,10 @@ export class VaultPopupItemsService {
 
   /**
    * Sort function for ciphers to be used in the autofill section of the Vault tab.
-   * Sorts by type, then by last used date, and finally by name.
+   * Sorts by cipher type only (login, card, identity, etc.).
    * @private
    */
-  private sortCiphersForAutofill(a: CipherViewLike, b: CipherViewLike): number {
+  private sortByType(a: CipherViewLike, b: CipherViewLike): number {
     const typeOrder = {
       [CipherType.Login]: 1,
       [CipherType.Card]: 2,
@@ -434,15 +443,13 @@ export class VaultPopupItemsService {
     const aType = CipherViewLikeUtils.getType(a);
     const bType = CipherViewLikeUtils.getType(b);
 
-    // Compare types first
     if (typeOrder[aType] < typeOrder[bType]) {
       return -1;
     } else if (typeOrder[aType] > typeOrder[bType]) {
       return 1;
     }
 
-    // If types are the same, then sort by last used then name
-    return this.cipherService.sortCiphersByLastUsedThenName(a, b);
+    return 0;
   }
 }
 

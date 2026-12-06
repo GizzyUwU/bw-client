@@ -1,0 +1,182 @@
+name: Sync Upstream Changes
+
+on:
+  schedule:
+    # Run daily at 2 AM UTC (adjust as needed)
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch to sync'
+        required: false
+        default: 'custom/subdomain-first-sorting'
+        type: string
+      dry_run:
+        description: 'Dry run (no push)'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+    
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+      
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+      
+      - name: Add upstream remote
+        run: |
+          git remote add upstream https://github.com/bitwarden/clients.git || true
+          git fetch upstream
+      
+      - name: Determine branch to sync
+        id: branch
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "branch=${{ inputs.branch }}" >> $GITHUB_OUTPUT
+          else
+            echo "branch=custom/subdomain-first-sorting" >> $GITHUB_OUTPUT
+          fi
+      
+      - name: Checkout target branch
+        run: |
+          git checkout ${{ steps.branch.outputs.branch }}
+      
+      - name: Check for upstream changes
+        id: check
+        run: |
+          UPSTREAM_COMMIT=$(git rev-parse upstream/main)
+          CURRENT_COMMIT=$(git rev-parse HEAD)
+          
+          # Check if upstream/main has commits we don't have
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "has_changes=false" >> $GITHUB_OUTPUT
+            echo "✅ No new upstream changes to sync"
+          else
+            echo "has_changes=true" >> $GITHUB_OUTPUT
+            echo "new_commits=$(git rev-list HEAD..upstream/main --count)" >> $GITHUB_OUTPUT
+            echo "📦 Found $(git rev-list HEAD..upstream/main --count) new upstream commits"
+          fi
+      
+      - name: Attempt merge
+        if: steps.check.outputs.has_changes == 'true'
+        id: merge
+        run: |
+          # Try to merge upstream/main
+          if git merge upstream/main --no-edit; then
+            echo "success=true" >> $GITHUB_OUTPUT
+            echo "✅ Merge successful"
+          else
+            echo "success=false" >> $GITHUB_OUTPUT
+            echo "❌ Merge failed with conflicts"
+            
+            # Get conflict details
+            CONFLICT_FILES=$(git diff --name-only --diff-filter=U | tr '\n' ', ')
+            echo "conflicts=${CONFLICT_FILES}" >> $GITHUB_OUTPUT
+            
+            # Abort the merge
+            git merge --abort
+            exit 1
+          fi
+      
+      - name: Push changes
+        if: steps.merge.outputs.success == 'true' && github.event.inputs.dry_run != 'true'
+        run: |
+          git push origin ${{ steps.branch.outputs.branch }}
+          echo "✅ Pushed ${NEW_COMMITS} upstream commits to ${{ steps.branch.outputs.branch }}"
+        env:
+          NEW_COMMITS: ${{ steps.check.outputs.new_commits }}
+      
+      - name: Create issue on conflict
+        if: failure() && steps.merge.outputs.success == 'false'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const title = '🔄 Upstream Sync Failed - Merge Conflicts';
+            const body = `## Merge Conflict Detected
+            
+            The automated upstream sync encountered merge conflicts.
+            
+            **Branch:** \`${{ steps.branch.outputs.branch }}\`
+            **New upstream commits:** ${{ steps.check.outputs.new_commits }}
+            **Conflicted files:** ${{ steps.merge.outputs.conflicts }}
+            
+            ### Manual Resolution Required
+            
+            Please resolve the conflicts manually:
+            
+            \`\`\`bash
+            git fetch upstream
+            git checkout ${{ steps.branch.outputs.branch }}
+            git merge upstream/main
+            # Resolve conflicts in the files listed above
+            git add <resolved-files>
+            git commit
+            git push origin ${{ steps.branch.outputs.branch }}
+            \`\`\`
+            
+            ### View the changes
+            
+            See what changed upstream:
+            https://github.com/bitwarden/clients/commits/main
+            
+            ---
+            _This is an automated issue created by the upstream sync workflow._`;
+            
+            // Check if there's already an open issue for this
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'upstream-sync'
+            });
+            
+            const existingIssue = issues.find(issue => issue.title === title);
+            
+            if (existingIssue) {
+              // Update existing issue
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existingIssue.number,
+                body: `## Another sync attempt failed\n\n**Date:** ${new Date().toISOString()}\n**New commits:** ${{ steps.check.outputs.new_commits }}\n**Conflicts:** ${{ steps.merge.outputs.conflicts }}`
+              });
+            } else {
+              // Create new issue
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: title,
+                body: body,
+                labels: ['upstream-sync', 'bug']
+              });
+            }
+      
+      - name: Create success summary
+        if: success() && steps.check.outputs.has_changes == 'true'
+        run: |
+          echo "## ✅ Upstream Sync Successful" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Branch:** \`${{ steps.branch.outputs.branch }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **New commits:** ${{ steps.check.outputs.new_commits }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Dry run:** ${{ github.event.inputs.dry_run || 'false' }}" >> $GITHUB_STEP_SUMMARY
+      
+      - name: No changes summary
+        if: steps.check.outputs.has_changes == 'false'
+        run: |
+          echo "## ℹ️ No Upstream Changes" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Your branch is already up to date with upstream/main." >> $GITHUB_STEP_SUMMARY

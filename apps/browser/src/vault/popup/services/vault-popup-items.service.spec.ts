@@ -126,6 +126,7 @@ describe("VaultPopupItemsService", () => {
     cipherServiceMock.filterCiphersForUrl.mockImplementation(async (ciphers) =>
       ciphers.filter((c) => ["0", "1"].includes(uuidAsString(c.id))),
     );
+    cipherServiceMock.sortCiphersForUrl.mockImplementation(async (ciphers) => ciphers);
     vaultSettingsServiceMock.showCardsCurrentTab$ = new BehaviorSubject(false);
     vaultSettingsServiceMock.showIdentitiesCurrentTab$ = new BehaviorSubject(false);
 
@@ -303,7 +304,7 @@ describe("VaultPopupItemsService", () => {
             expectedTypeOrder[CipherViewLikeUtils.getType(next)],
           );
         }
-        expect(cipherServiceMock.sortCiphersByLastUsedThenName).toHaveBeenCalled();
+        expect(cipherServiceMock.sortCiphersForUrl).toHaveBeenCalled();
         done();
       });
     });

@@ -214,6 +214,7 @@ describe("OverlayBackground", () => {
     logService = mock<LogService>();
     cipherService = mock<CipherService>({
       getAllDecryptedForUrl: jest.fn().mockResolvedValue([]),
+      sortCiphersForUrl: jest.fn().mockImplementation(async (ciphers: any[]) => ciphers),
     });
     enableNotificationAnimationMock$ = new BehaviorSubject(true);
     enableInlineMenuAnimationMock$ = new BehaviorSubject(true);

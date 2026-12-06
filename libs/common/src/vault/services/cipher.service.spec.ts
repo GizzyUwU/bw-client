@@ -617,6 +617,7 @@ describe("Cipher Service", () => {
 
       beforeEach(() => {
         domainSettingsService.getUrlEquivalentDomains.mockReturnValue(of(new Set<string>()));
+        domainSettingsService.resolvedDefaultUriMatchStrategy$ = of(UriMatchStrategy.Domain);
       });
 
       it("excludes a restricted login with a matching URI", async () => {
@@ -641,6 +642,83 @@ describe("Cipher Service", () => {
         );
 
         expect(result).toEqual([view]);
+      });
+
+      it("prioritizes host-matched (subdomain) logins over domain-matched (parent) logins", async () => {
+        // Visiting sub.example.com: a cipher for sub.example.com (host match, quality=3) should
+        // appear before one for example.com (domain-only match, quality=0).
+        const subdomainLogin = new CipherView();
+        subdomainLogin.id = "sub-login" as CipherId;
+        subdomainLogin.type = CipherType.Login;
+        subdomainLogin.name = "Subdomain Login";
+        subdomainLogin.login = new LoginView();
+        const subUri = new LoginUriView();
+        subUri.uri = "https://sub.example.com";
+        subUri.match = UriMatchStrategy.Host;
+        subdomainLogin.login.uris = [subUri];
+
+        const parentLogin = new CipherView();
+        parentLogin.id = "parent-login" as CipherId;
+        parentLogin.type = CipherType.Login;
+        parentLogin.name = "Parent Login";
+        parentLogin.login = new LoginView();
+        const parentUri = new LoginUriView();
+        parentUri.uri = "https://example.com";
+        // Domain match strategy (default): matches anything under example.com
+        // but is less specific than a subdomain-specific Host match.
+        parentUri.match = UriMatchStrategy.Domain;
+        parentLogin.login.uris = [parentUri];
+
+        const result = await cipherService.filterCiphersForUrl(
+          // Give parent first in input to verify sort actually re-orders
+          [parentLogin, subdomainLogin],
+          "https://sub.example.com/login",
+          undefined,
+          UriMatchStrategy.Domain,
+        );
+
+        // Subdomain (host match, quality=3) must come before parent domain (quality=0)
+        expect(result).toHaveLength(2);
+        expect(result[0].id).toBe("sub-login");
+        expect(result[1].id).toBe("parent-login");
+      });
+
+      it("prioritizes a subdomain-specific Domain cipher over a bare base-domain cipher", async () => {
+        // Two ciphers both saved with Domain match strategy. The one saved for the
+        // specific subdomain should come first when visiting that subdomain.
+        const subDomainLogin = new CipherView();
+        subDomainLogin.id = "sub-domain" as CipherId;
+        subDomainLogin.type = CipherType.Login;
+        subDomainLogin.name = "Sub Domain Login";
+        subDomainLogin.login = new LoginView();
+        const subUri = new LoginUriView();
+        subUri.uri = "https://sub.example.com";
+        subUri.match = UriMatchStrategy.Domain;
+        subDomainLogin.login.uris = [subUri];
+
+        const baseDomainLogin = new CipherView();
+        baseDomainLogin.id = "base-domain" as CipherId;
+        baseDomainLogin.type = CipherType.Login;
+        baseDomainLogin.name = "Base Domain Login";
+        baseDomainLogin.login = new LoginView();
+        const baseUri = new LoginUriView();
+        baseUri.uri = "https://example.com";
+        baseUri.match = UriMatchStrategy.Domain;
+        baseDomainLogin.login.uris = [baseUri];
+
+        const result = await cipherService.filterCiphersForUrl(
+          // Give base-domain first to verify the sort re-orders
+          [baseDomainLogin, subDomainLogin],
+          "https://sub.example.com/login",
+          undefined,
+          UriMatchStrategy.Domain,
+        );
+
+        expect(result).toHaveLength(2);
+        // sub.example.com cipher (quality=3, hostname matches target exactly)
+        // beats example.com cipher (quality=0, just the base domain)
+        expect(result[0].id).toBe("sub-domain");
+        expect(result[1].id).toBe("base-domain");
       });
     });
   });
