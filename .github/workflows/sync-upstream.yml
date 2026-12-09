@@ -17,6 +17,10 @@ on:
         default: false
         type: boolean
 
+concurrency:
+  group: sync-upstream-${{ github.event.inputs.branch || 'custom/subdomain-first-sorting' }}
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
@@ -54,7 +58,8 @@ jobs:
       
       - name: Checkout target branch
         run: |
-          git checkout ${{ steps.branch.outputs.branch }}
+          git fetch origin ${{ steps.branch.outputs.branch }}
+          git checkout -B ${{ steps.branch.outputs.branch }} origin/${{ steps.branch.outputs.branch }}
       
       - name: Check for upstream changes
         id: check
