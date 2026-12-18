@@ -2374,6 +2374,15 @@
   "selectRow": {
     "message": "Select row"
   },
+  "deselectAll": {
+    "message": "Deselect all"
+  },
+  "selectionOptions": {
+    "message": "Selection options"
+  },
+  "selectCurrentPage": {
+    "message": "Select current page"
+  },
   "showingItemRange": {
     "message": "Showing $START$ - $END$ of $TOTAL$",
     "placeholders": {
@@ -6758,6 +6767,31 @@
   },
   "editShortcut": {
     "message": "Edit shortcut"
+  },
+  "enableAppAutofill": {
+    "message": "Enable app autofill"
+  },
+  "enableAppAutofillShortcut": {
+    "message": "Enable app autofill shortcut:"
+  },
+  "autotypeUpgradeTitle": {
+    "message": "Log in to desktop apps instantly"
+  },
+  "autotypeUpgradeDescription": {
+    "message": "With Premium, you can log in to desktop apps using autofill."
+  },
+  "autotypeUnlockConnectApps": {
+    "message": "Connect your desktop apps to Bitwarden"
+  },
+  "autotypeUnlockFillInstantly": {
+    "message": "Fill usernames and passwords instantly from your encrypted vault"
+  },
+  "autotypeUnlockSaveTime": {
+    "message": "Save time on every login, across every app"
+  },
+  "autotypeFeatureName": {
+    "message": "autofill",
+    "description": "Feature name inserted mid-sentence after 'Premium features like'"
   },
   "archiveNoun": {
     "message": "Archive",

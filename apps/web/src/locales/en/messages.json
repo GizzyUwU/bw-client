@@ -1912,6 +1912,12 @@
   "selectRow": {
     "message": "Select row"
   },
+  "selectionOptions": {
+    "message": "Selection options"
+  },
+  "selectCurrentPage": {
+    "message": "Select current page"
+  },
   "showingItemRange": {
     "message": "Showing $START$ - $END$ of $TOTAL$",
     "placeholders": {
@@ -5688,6 +5694,9 @@
   },
   "contactSupportShort": {
     "message": "Contact Support"
+  },
+  "contactSupportSentenceCase": {
+    "message": "Contact support"
   },
   "updatedPaymentMethod": {
     "message": "Updated payment method."
@@ -12124,6 +12133,15 @@
       }
     }
   },
+  "tooManyEmailsForRemainingSeatsWhileBlocked": {
+    "message": "Only $COUNT$ seats left. Remove some email addresses, or contact support to add seats.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
   "fieldsNeedAttention": {
     "message": "$COUNT$ field(s) above need your attention.",
     "placeholders": {
@@ -15309,9 +15327,6 @@
   },
   "secureYourInfrastructure": {
     "message": "Secure your infrastructure"
-  },
-  "protectYourFamilyOrBusiness": {
-    "message": "Protect your family or business"
   },
   "upgradeOrganizationCloseSecurityGaps": {
     "message": "Close security gaps with monitoring reports"
@@ -21968,6 +21983,9 @@
   "cancelAnytime": {
     "message": "Cancel anytime",
     "description": "Reassurance under the Premium upgrade button"
+  },
+  "subscriptionChangesBlocked": {
+    "message": "You cannot manage your subscription because an update has already been scheduled. To make further changes, contact support."
   },
   "resendInvite": {
     "message": "Resend invite",
