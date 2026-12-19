@@ -304,9 +304,14 @@ export class CipherService implements CipherServiceAbstraction {
     try {
       return await write();
     } catch (e) {
-      this.redecryptCipherViewsForUser$.next(userId);
+      this.onWriteFailed(userId);
       throw e;
     }
+  }
+
+  /** Runs after a server write fails. Encrypted state is unchanged, so this decrypts again. */
+  protected onWriteFailed(userId: UserId): void {
+    this.redecryptCipherViewsForUser$.next(userId);
   }
 
   async clearCache(userId?: UserId): Promise<void> {
@@ -1347,7 +1352,7 @@ export class CipherService implements CipherServiceAbstraction {
       });
     }
 
-    await this.clearCache();
+    await this.clearCache(userId);
     await this.encryptedCiphersState(userId).update(() => ciphers);
   }
 
@@ -1653,7 +1658,7 @@ export class CipherService implements CipherServiceAbstraction {
       (id as string[]).forEach(setDeletedDate);
     }
 
-    await this.clearCache();
+    await this.clearCache(userId);
     await this.encryptedCiphersState(userId).update(() => {
       if (ciphers == null) {
         ciphers = {};
@@ -1703,7 +1708,7 @@ export class CipherService implements CipherServiceAbstraction {
       clearDeletedDate(cipher as { id: string; revisionDate: string });
     }
 
-    await this.clearCache();
+    await this.clearCache(userId);
     await this.encryptedCiphersState(userId).update(() => {
       if (ciphers == null) {
         ciphers = {};
